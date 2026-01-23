@@ -3,39 +3,95 @@ import pandas as pd
 import glob
 import os
 import re
+import google.generativeai as genai
 
-st.set_page_config(page_title="主動式 ETF 持股戰情室", layout="wide")
-st.title("🚀 主動式 ETF 持股明細變動")
+st.set_page_config(page_title="ETF 持股戰情室", layout="wide")
+st.title("🚀 ETF 持股明細變動比較")
 
 # 確保 data 資料夾存在
 if not os.path.exists("data"):
     os.makedirs("data")
 
 # ==========================================
+# 0. Gemini AI 設定與函式
+# ==========================================
+def ask_gemini_analysis(api_key, ticker, date_new, date_old, added, removed, final_df, cont_buy_3):
+    """將整理好的數據餵給 Gemini 進行分析"""
+    if not api_key:
+        return "⚠️ 請先在左側輸入 Google Gemini API Key 才能使用 AI 分析功能。"
+    
+    try:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel('gemini-1.5-flash') # 使用輕量快速模型
+
+        # 1. 整理數據成文字 Prompt
+        # 只取權重變化最大的前 10 名和後 10 名，避免 Token 爆掉
+        top_changes = final_df.head(10).to_string(index=False)
+        bottom_changes = final_df.tail(10).to_string(index=False)
+        
+        # 新增與剔除名單
+        added_list = ", ".join(added['股票名稱'].tolist()) if not added.empty else "無"
+        removed_list = ", ".join(removed['股票名稱'].tolist()) if not removed.empty else "無"
+        
+        # 連續買進名單
+        cont_buy_list = ""
+        if cont_buy_3 is not None and not cont_buy_3.empty:
+            cont_buy_list = cont_buy_3.head(5).to_string(index=False)
+        else:
+            cont_buy_list = "無顯著連續買進個股"
+
+        prompt = f"""
+        你是一位專業的 ETF 基金經理人分析師。請根據以下數據，分析 {ticker} ETF 在 {date_old} 到 {date_new} 期間的持股變動策略。
+
+        【數據摘要】
+        1. 新增成分股：{added_list}
+        2. 剔除成分股：{removed_list}
+        3. 連續 3 日以上買進強勢股 (前 5 名)：
+        {cont_buy_list}
+        
+        4. 權重增加最多的前 10 檔股票 (表格含權重變化與股數增減)：
+        {top_changes}
+        
+        5. 權重減少最多的前 10 檔股票：
+        {bottom_changes}
+
+        【你的任務】
+        請用繁體中文，列點給出約 300 字的專業簡評，包含：
+        - **換股邏輯分析**：經理人這次主要加碼哪個產業？減碼哪個產業？
+        - **重點個股點評**：針對連續買進或大舉加碼的個股做簡單點評。
+        - **操作風格解讀**：這次調整偏向積極攻擊還是防守？
+        
+        (請直接給出分析結果，不需要開頭問候語)
+        """
+        
+        with st.spinner('🤖 Gemini 正在閱讀財報並撰寫分析中...'):
+            response = model.generate_content(prompt)
+            return response.text
+
+    except Exception as e:
+        return f"❌ AI 分析失敗: {str(e)}"
+
+# ==========================================
 # 1. 工具函式：目錄建立與讀取
 # ==========================================
 @st.cache_data
 def build_file_catalog(folder_path="data"):
-    """掃描資料夾，建立檔案索引目錄"""
     catalog = []
     files = glob.glob(os.path.join(folder_path, "*.xlsx"))
     
     for file_path in files:
         try:
             filename = os.path.basename(file_path)
-            # 1. 抓代號 (從檔名)
             ticker = filename.split('_')[0]
-            
-            # 2. 抓日期
             date_obj = None
             
-            # 方法 A: 檔名優先 (最穩)
+            # 方法 A: 檔名優先
             date_match_file = re.search(r'(\d{8})', filename)
             if date_match_file:
                 date_str = date_match_file.group(1)
                 date_obj = pd.to_datetime(date_str, format='%Y%m%d')
             
-            # 方法 B: 讀不到檔名才去讀 Excel 內容
+            # 方法 B: 讀不到檔名才去讀 Excel
             if date_obj is None:
                 try:
                     df_header = pd.read_excel(file_path, engine='openpyxl', header=None, nrows=5)
@@ -51,29 +107,19 @@ def build_file_catalog(folder_path="data"):
                     pass
 
             if date_obj is not None:
-                catalog.append({
-                    "Ticker": ticker,
-                    "Date": date_obj,
-                    "FilePath": file_path
-                })
+                catalog.append({"Ticker": ticker, "Date": date_obj, "FilePath": file_path})
                 
-        except Exception as e:
+        except Exception:
             continue
             
-    if not catalog:
-        return pd.DataFrame()
-    
+    if not catalog: return pd.DataFrame()
     df = pd.DataFrame(catalog)
-    # 確保日期是最新的在上面
     return df.sort_values(by=['Ticker', 'Date'], ascending=[True, False])
 
 @st.cache_data
 def get_holdings_data(file_path):
-    """讀取並清洗單一檔案的持股明細"""
     try:
         df = pd.read_excel(file_path, engine='openpyxl', header=None)
-        
-        # --- 1. 智慧搜尋表頭 ---
         target_keywords = ["股票代號", "證券代號", "Bond Ticker"]
         
         start_row = None
@@ -85,98 +131,58 @@ def get_holdings_data(file_path):
         
         if start_row is None: return None
             
-        # --- 2. 擷取與標準化 ---
         df.columns = df.iloc[start_row]
         holdings = df.iloc[start_row+1:].copy()
         
-        rename_map = {
-            '證券代號': '股票代號', '證券名稱': '股票名稱',
-            '權重(%)': '持股權重', '權重': '持股權重'
-        }
+        rename_map = {'證券代號': '股票代號', '證券名稱': '股票名稱', '權重(%)': '持股權重', '權重': '持股權重'}
         holdings = holdings.rename(columns=rename_map)
         
         required_cols = ['股票代號', '股票名稱', '股數', '持股權重']
         for col in required_cols:
-            if col not in holdings.columns:
-                holdings[col] = 0
+            if col not in holdings.columns: holdings[col] = 0
 
-        holdings = holdings[required_cols]
-        holdings = holdings.dropna(subset=['股票代號'])
+        holdings = holdings[required_cols].dropna(subset=['股票代號'])
         
-        # --- 3. 數據清洗 ---
-        holdings['股數'] = holdings['股數'].astype(str).str.replace(',', '', regex=True)
-        holdings['股數'] = pd.to_numeric(holdings['股數'], errors='coerce').fillna(0)
-        
-        holdings['持股權重'] = holdings['持股權重'].astype(str).str.replace('%', '', regex=True)
-        holdings['持股權重'] = pd.to_numeric(holdings['持股權重'], errors='coerce').fillna(0)
-        
+        holdings['股數'] = pd.to_numeric(holdings['股數'].astype(str).str.replace(',', '', regex=True), errors='coerce').fillna(0)
+        holdings['持股權重'] = pd.to_numeric(holdings['持股權重'].astype(str).str.replace('%', '', regex=True), errors='coerce').fillna(0)
         holdings['股票代號'] = holdings['股票代號'].astype(str).str.split('.').str[0]
         
         return holdings.set_index('股票代號')
-
-    except Exception as e:
+    except Exception:
         return None
 
 def analyze_continuous_buying(df_ticker_files, days=3):
-    """分析連續買進股票"""
-    # 取出最近 N 天的檔案 (df_ticker_files 已經按日期排序過)
     recent_files = df_ticker_files.head(days)
+    if len(recent_files) < days: return None, f"資料不足 {days} 天"
     
-    if len(recent_files) < days:
-        return None, f"資料不足 {days} 天"
-    
-    # 讀取這幾天的資料並合併
     merged_shares = pd.DataFrame()
-    
     for _, row in recent_files.iterrows():
         date_str = row['Date'].strftime('%Y-%m-%d')
         df = get_holdings_data(row['FilePath'])
         if df is not None:
-            # 我們只需要股數來判斷買進
             if merged_shares.empty:
                 merged_shares = df[['股票名稱', '股數']].rename(columns={'股數': date_str})
             else:
-                # 合併，只保留股數
                 temp_df = df[['股數']].rename(columns={'股數': date_str})
                 merged_shares = merged_shares.join(temp_df, how='outer')
     
-    # 填補 NaN 為 0
     merged_shares = merged_shares.fillna(0)
-    
-    # 判斷邏輯：每一天都比前一天多
-    # 欄位順序是 [今天, 昨天, 前天...] (因為我們是依序讀取的)
-    date_cols = merged_shares.columns[1:] # 排除 '股票名稱'
-    
-    # 建立一個遮罩，預設為 True
+    date_cols = merged_shares.columns[1:]
     is_continuous = pd.Series([True] * len(merged_shares), index=merged_shares.index)
     
-    # 檢查: Date_i > Date_i+1 (今天 > 昨天)
     for i in range(len(date_cols) - 1):
-        today_col = date_cols[i]
-        yesterday_col = date_cols[i+1]
-        
-        # 條件：今天股數 > 昨天股數
-        condition = merged_shares[today_col] > merged_shares[yesterday_col]
+        condition = merged_shares[date_cols[i]] > merged_shares[date_cols[i+1]]
         is_continuous = is_continuous & condition
         
     result_stocks = merged_shares[is_continuous].copy()
-    
-    # 算出總增加幅度 (今天 - 最早那天)
     if not result_stocks.empty:
-        newest_col = date_cols[0]
-        oldest_col = date_cols[-1]
-        result_stocks['總增量'] = result_stocks[newest_col] - result_stocks[oldest_col]
+        result_stocks['總增量'] = result_stocks[date_cols[0]] - result_stocks[date_cols[-1]]
         result_stocks = result_stocks.sort_values(by='總增量', ascending=False)
-        return result_stocks[['股票名稱', newest_col, '總增量']], None
+        return result_stocks[['股票名稱', date_cols[0], '總增量']], None
     else:
         return pd.DataFrame(), None
 
-# ==========================================
-# 主程式邏輯 (整合分析)
-# ==========================================
 def analyze_etf_full(ticker, date_new_str, date_old_str, df_ticker_files):
-    
-    # 1. 基礎比較 (兩日)
     path_new = df_ticker_files[df_ticker_files['Date'] == pd.Timestamp(date_new_str)].iloc[0]['FilePath']
     path_old = df_ticker_files[df_ticker_files['Date'] == pd.Timestamp(date_old_str)].iloc[0]['FilePath']
     
@@ -200,7 +206,6 @@ def analyze_etf_full(ticker, date_new_str, date_old_str, df_ticker_files):
         added = merged[merged['持股權重_舊'] == 0].copy()
         removed = merged[merged['持股權重_新'] == 0].copy()
 
-    # 2. 進階分析 (3日 & 5日 連買)
     cont_buy_3, msg_3 = analyze_continuous_buying(df_ticker_files, days=3)
     cont_buy_5, msg_5 = analyze_continuous_buying(df_ticker_files, days=5)
 
@@ -214,6 +219,13 @@ def highlight_change(val):
 # 2. 側邊欄 UI
 # ==========================================
 st.sidebar.title("🎛️ 控制面板")
+
+# --- API KEY 輸入區 ---
+st.sidebar.subheader("🔑 Gemini API 設定")
+api_key = st.sidebar.text_input("請輸入 Google API Key", type="password", placeholder="AIzaSy...")
+st.sidebar.markdown("[👉 取得免費 API Key](https://aistudio.google.com/app/apikey)")
+st.sidebar.markdown("---")
+
 st.sidebar.subheader("📤 上傳每日新數據")
 uploaded_files = st.sidebar.file_uploader("拖曳 Excel 檔案到這裡", type=['xlsx'], accept_multiple_files=True)
 
@@ -273,10 +285,23 @@ for i, ticker in enumerate(tickers):
         st.subheader(f"{ticker} 持股變動分析")
         st.caption(f"📅 比較區間：**{date_old}** vs **{date_new}**")
         
-        # 執行全部分析
         final_df, added, removed, cont_buy_3, cont_buy_5 = analyze_etf_full(ticker, date_new, date_old, df_files)
         
         if final_df is not None:
+            # --- 0. AI 分析區塊 (新增) ---
+            st.markdown("### 🤖 Gemini 智能解盤")
+            if st.button(f"✨ 請 AI 分析 {ticker} 今日變動", key=f"ai_btn_{ticker}"):
+                ai_result = ask_gemini_analysis(
+                    api_key, ticker, date_new, date_old, 
+                    added, removed, final_df, cont_buy_3
+                )
+                st.markdown(f"""
+                <div style="background-color: #f0f2f6; padding: 20px; border-radius: 10px; color: #333;">
+                    {ai_result}
+                </div>
+                """, unsafe_allow_html=True)
+            st.divider()
+
             # --- A. 摘要區 ---
             col1, col2 = st.columns(2)
             with col1:
@@ -292,31 +317,21 @@ for i, ticker in enumerate(tickers):
 
             st.divider()
 
-            # --- B. 連續買進強勢股 (新功能) ---
+            # --- B. 連續買進強勢股 ---
             st.subheader("🚀 連續買進強勢股")
             col_trend3, col_trend5 = st.columns(2)
             
             with col_trend3:
                 st.info("📈 近 3 日連續買進 (股數遞增)")
                 if cont_buy_3 is not None and not cont_buy_3.empty:
-                    st.dataframe(
-                        cont_buy_3.style.format({'總增量': '{:+,.0f}'}),
-                        use_container_width=True, hide_index=True
-                    )
-                elif isinstance(cont_buy_3, str): # 錯誤訊息
-                    st.caption(cont_buy_3) # 資料不足
+                    st.dataframe(cont_buy_3.style.format({'總增量': '{:+,.0f}'}), use_container_width=True, hide_index=True)
                 else:
                     st.caption("無符合條件個股")
                     
             with col_trend5:
                 st.warning("🔥 近 5 日連續買進 (股數遞增)")
                 if cont_buy_5 is not None and not cont_buy_5.empty:
-                    st.dataframe(
-                        cont_buy_5.style.format({'總增量': '{:+,.0f}'}),
-                        use_container_width=True, hide_index=True
-                    )
-                elif isinstance(cont_buy_5, str):
-                    st.caption(cont_buy_5) # 資料不足
+                    st.dataframe(cont_buy_5.style.format({'總增量': '{:+,.0f}'}), use_container_width=True, hide_index=True)
                 else:
                     st.caption("無符合條件個股")
 
